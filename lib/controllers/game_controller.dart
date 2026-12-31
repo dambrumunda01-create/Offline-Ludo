@@ -2,34 +2,38 @@ import 'dart:async';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 
 import '../models/board_geometry.dart';
 import '../models/game_settings.dart';
 import '../models/game_state.dart';
 import '../models/ludo_enums.dart';
 import '../models/player_state.dart';
+import '../models/saved_game_entry.dart';
 import '../models/undo_snapshot.dart';
 import '../services/ai_engine.dart';
 import '../services/sound_service.dart';
 import '../services/storage_service.dart';
 
-/// Orchestrates turns, animations, AI bots, the ~2.2s Undo grace window, SFX, and local saves.
+/// Orchestrates turns, multi-mode rules (Classic, Team Up 2v2, Quick, One Token Out),
+/// animations, capture/confetti VFX events, haptics, AI grace countdown, 1-step Undo,
+/// and multiple local Saved Games.
 class GameController extends ChangeNotifier {
   GameController({
     required this._storage,
     required this._sound,
     Random? random,
-    this.diceRollDuration = const Duration(milliseconds: 460),
+    this.diceRollDuration = const Duration(milliseconds: 480),
     this.stepHopDuration = const Duration(milliseconds: 145),
-    this.unlockDuration = const Duration(milliseconds: 240),
-    this.captureDuration = const Duration(milliseconds: 300),
+    this.unlockDuration = const Duration(milliseconds: 260),
+    this.captureDuration = const Duration(milliseconds: 340),
     this.aiThinkDuration = const Duration(milliseconds: 520),
-    this.aiGraceDuration = const Duration(milliseconds: 2200),
-    this.noMoveNoticeDuration = const Duration(milliseconds: 950),
+    this.aiGraceDuration = const Duration(milliseconds: 2000),
+    this.noMoveNoticeDuration = const Duration(milliseconds: 900),
   }) : _random = random ?? Random.secure(),
        _settings = _storage.loadSettings() {
     _sound.setEnabled(_settings.soundEnabled);
-    _savedMatch = _storage.loadActiveMatch();
+    _savedGames = _storage.loadSavedGames();
   }
 
   final StorageService _storage;
@@ -46,7 +50,7 @@ class GameController extends ChangeNotifier {
 
   GameSettings _settings;
   GameState? _state;
-  GameState? _savedMatch;
+  List<SavedGameEntry> _savedGames = const [];
 
   int _rollingDisplayFace = 1;
   bool _isDiceRolling = false;
@@ -54,13 +58,21 @@ class GameController extends ChangeNotifier {
   double _aiGraceProgress = 0.0; // 1.0 -> 0.0 countdown
   bool _disposed = false;
 
-  /// Incremented on undo/restart/dispose so stale async animation loops abort safely.
   int _actionEpoch = 0;
 
-  /// Transient visual override for a single token currently hopping or returning to yard.
+  // Token animation state.
   (int playerIndex, int tokenIndex)? _hoppingToken;
-  double _hopLift = 0.0;
   bool _hopIsUnlock = false;
+  bool _isSquashLanding = false;
+  (int playerIndex, int tokenIndex)? _returningToken;
+
+  // Transient VFX triggers consumed by LudoBoardWidget / GameScreen.
+  int _captureVfxTick = 0;
+  GridPos? _captureVfxPos;
+  PlayerColor? _captureVfxColor;
+  int _confettiTick = 0;
+  bool _confettiIsWin = false;
+  GridPos? _confettiOrigin;
 
   Timer? _aiTimer;
   Timer? _graceTickTimer;
@@ -68,8 +80,9 @@ class GameController extends ChangeNotifier {
 
   GameSettings get settings => _settings;
   GameState? get state => _state;
-  GameState? get savedMatch => _savedMatch;
-  bool get hasSavedMatch => _savedMatch != null;
+  List<SavedGameEntry> get savedGames => List.unmodifiable(_savedGames);
+  GameState? get savedMatch => _savedGames.isEmpty ? null : _savedGames.first.state;
+  bool get hasSavedMatch => _savedGames.isNotEmpty;
 
   bool get isDiceRolling => _isDiceRolling;
   int get displayedDiceValue =>
@@ -79,8 +92,16 @@ class GameController extends ChangeNotifier {
   double get aiGraceProgress => _aiGraceProgress;
 
   (int playerIndex, int tokenIndex)? get hoppingToken => _hoppingToken;
-  double get hopLift => _hopLift;
   bool get hopIsUnlock => _hopIsUnlock;
+  bool get isSquashLanding => _isSquashLanding;
+  (int playerIndex, int tokenIndex)? get returningToken => _returningToken;
+
+  int get captureVfxTick => _captureVfxTick;
+  GridPos? get captureVfxPos => _captureVfxPos;
+  PlayerColor? get captureVfxColor => _captureVfxColor;
+  int get confettiTick => _confettiTick;
+  bool get confettiIsWin => _confettiIsWin;
+  GridPos? get confettiOrigin => _confettiOrigin;
 
   bool get canHumanRollDice {
     final s = _state;
@@ -100,6 +121,15 @@ class GameController extends ChangeNotifier {
     return s.undoChargesForDisplay(_settings.undoLimitMode);
   }
 
+  /// Whose tokens are currently selectable (matches partner index in Team Up when assisting).
+  int? get selectableOwnerIndex {
+    final s = _state;
+    if (s == null || s.turnPhase != TurnPhase.awaitingMove || s.currentPlayer.isAi) {
+      return null;
+    }
+    return s.effectiveMoverIndex(s.currentPlayerIndex);
+  }
+
   Set<int> get selectableTokenIndices {
     final s = _state;
     if (s == null) return const {};
@@ -108,52 +138,89 @@ class GameController extends ChangeNotifier {
     }
     final dice = s.diceValue;
     if (dice == null) return const {};
-    return s.validTokenIndices(s.currentPlayerIndex, dice).toSet();
+    final mover = s.effectiveMoverIndex(s.currentPlayerIndex);
+    return s.validTokenIndices(mover, dice).toSet();
   }
 
   // ---------------------------------------------------------------------------
-  // Match Lifecycle
+  // Match Lifecycle & Multi-Save Management
   // ---------------------------------------------------------------------------
 
-  void startNewMatch({required GameMode gameMode, int playerCount = 4}) {
+  void startNewMatch({
+    required GameMode gameMode,
+    GameRule gameRule = GameRule.classic,
+    bool oneTokenOut = false,
+    int playerCount = 4,
+    int pairIndex = 0,
+    Map<int, String>? customNames,
+    TokenSkin? tokenSkin,
+    BoardThemeId? boardTheme,
+  }) {
     _cancelTimers();
     _actionEpoch++;
-    _hoppingToken = null;
-    _hopLift = 0.0;
-    _hopIsUnlock = false;
-    _isDiceRolling = false;
-    _isAiGraceActive = false;
-    _aiGraceProgress = 0.0;
+    _clearTransientVisuals();
 
     final fresh = GameState.newMatch(
       gameMode: gameMode,
+      gameRule: gameRule,
+      oneTokenOut: oneTokenOut,
       playerCount: playerCount,
+      pairIndex: pairIndex,
+      customNames: customNames,
+      tokenSkin: tokenSkin ?? _settings.selectedTokenSkin,
+      boardTheme: boardTheme ?? _settings.selectedTheme,
     );
-    _state = fresh;
-    _savedMatch = fresh;
-    unawaited(_storage.saveActiveMatch(fresh));
-    unawaited(_sound.playButtonTap());
-    notifyListeners();
+    _commitState(fresh);
+    _playTapFeedback();
   }
 
-  void resumeSavedMatch() {
-    final match = _savedMatch ?? _storage.loadActiveMatch();
-    if (match == null) return;
+  void resumeSavedMatch([String? saveId]) {
+    _savedGames = _storage.loadSavedGames();
+    GameState? target;
+    if (saveId != null) {
+      for (final entry in _savedGames) {
+        if (entry.id == saveId) {
+          target = entry.state;
+          break;
+        }
+      }
+    } else if (_savedGames.isNotEmpty) {
+      target = _savedGames.first.state;
+    }
+    if (target == null) return;
+
     _cancelTimers();
     _actionEpoch++;
-    _state = match;
-    _savedMatch = match;
-    _isDiceRolling = false;
-    _hoppingToken = null;
-    unawaited(_sound.playButtonTap());
+    _clearTransientVisuals();
+    _state = target;
+    _playTapFeedback();
     notifyListeners();
     _scheduleAiIfNeededAfterRestore();
+  }
+
+  Future<void> deleteSavedGame(String saveId) async {
+    await _storage.deleteSavedGame(saveId);
+    _savedGames = _storage.loadSavedGames();
+    _playTapFeedback();
+    notifyListeners();
   }
 
   void restartCurrentMatch() {
     final s = _state;
     if (s == null) return;
-    startNewMatch(gameMode: s.gameMode, playerCount: s.playerCount);
+    final customNames = {
+      for (var i = 0; i < 4; i++) i: s.players[i].name,
+    };
+    startNewMatch(
+      gameMode: s.gameMode,
+      gameRule: s.gameRule,
+      oneTokenOut: s.oneTokenOut,
+      playerCount: s.playerCount,
+      pairIndex: s.pairIndex,
+      customNames: customNames,
+      tokenSkin: _settings.selectedTokenSkin,
+      boardTheme: _settings.selectedTheme,
+    );
   }
 
   void returnToHomeMenu() {
@@ -161,20 +228,19 @@ class GameController extends ChangeNotifier {
     _cancelTimers();
     _actionEpoch++;
     if (s != null) {
-      _savedMatch = s;
-      unawaited(_storage.saveActiveMatch(s));
+      unawaited(_persistMatch(s));
     }
     _state = null;
-    _isDiceRolling = false;
-    _isAiGraceActive = false;
-    _aiGraceProgress = 0.0;
-    unawaited(_sound.playButtonTap());
+    _clearTransientVisuals();
+    _playTapFeedback();
     notifyListeners();
   }
 
   void continueForRemainingRanks() {
     final s = _state;
     if (s == null || s.turnPhase != TurnPhase.gameOver) return;
+    if (s.gameRule != GameRule.classic) return;
+
     final nextIdx = s.nextActivePlayerIndex(s.currentPlayerIndex);
     final updatedPlayers = List<PlayerState>.from(s.players);
     updatedPlayers[nextIdx] = updatedPlayers[nextIdx].copyWith(
@@ -187,7 +253,7 @@ class GameController extends ChangeNotifier {
       consecutiveSixes: 0,
       continueAfterFirstWin: true,
       clearUndoSnapshot: true,
-      statusMessage: '${updatedPlayers[nextIdx].name} — Tap dice to roll',
+      statusMessage: null,
     );
     _commitState(nextState);
     if (nextState.currentPlayer.isAi) {
@@ -195,17 +261,29 @@ class GameController extends ChangeNotifier {
     }
   }
 
-  /// Called by WidgetsBindingObserver when app moves to background.
+  /// Tap-to-skip the remaining ~2.0s AI grace countdown when Undo is not needed.
+  void skipAiGrace() {
+    if (!_isAiGraceActive) return;
+    final s = _state;
+    if (s == null || s.turnPhase != TurnPhase.awaitingRoll || !s.currentPlayer.isAi) {
+      return;
+    }
+    _cancelTimers();
+    _isAiGraceActive = false;
+    _aiGraceProgress = 0.0;
+    _playTapFeedback();
+    notifyListeners();
+    unawaited(rollDice(fromAi: true));
+  }
+
   void onAppPaused() {
     _cancelTimers();
     final s = _state;
     if (s != null) {
-      _savedMatch = s;
-      unawaited(_storage.saveActiveMatch(s));
+      unawaited(_persistMatch(s));
     }
   }
 
-  /// Called by WidgetsBindingObserver when app resumes foreground.
   void onAppResumed() {
     _scheduleAiIfNeededAfterRestore();
   }
@@ -214,7 +292,6 @@ class GameController extends ChangeNotifier {
     final s = _state;
     if (s == null) return;
     if (s.turnPhase == TurnPhase.awaitingRoll && s.currentPlayer.isAi) {
-      // Preserve the human's ~2.2s Undo window if a revertible snapshot survived restart.
       final hasUndo = s.canUndo(_settings.undoLimitMode);
       _scheduleAiRoll(
         delay: hasUndo ? aiGraceDuration : aiThinkDuration,
@@ -244,31 +321,70 @@ class GameController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void toggleHaptics() {
+    final next = _settings.copyWith(hapticsEnabled: !_settings.hapticsEnabled);
+    _settings = next;
+    if (next.hapticsEnabled) {
+      _hapticSelection();
+    }
+    unawaited(_storage.saveSettings(next));
+    notifyListeners();
+  }
+
   void setUndoLimitMode(UndoLimitMode mode) {
     if (_settings.undoLimitMode == mode) return;
-    final next = _settings.copyWith(undoLimitMode: mode);
-    _settings = next;
-    unawaited(_storage.saveSettings(next));
-    unawaited(_sound.playButtonTap());
+    _settings = _settings.copyWith(undoLimitMode: mode);
+    unawaited(_storage.saveSettings(_settings));
+    _playTapFeedback();
     notifyListeners();
   }
 
   void toggleThreeSixesRule() {
-    final next = _settings.copyWith(
+    _settings = _settings.copyWith(
       threeSixesForfeitEnabled: !_settings.threeSixesForfeitEnabled,
     );
-    _settings = next;
-    unawaited(_storage.saveSettings(next));
-    unawaited(_sound.playButtonTap());
+    unawaited(_storage.saveSettings(_settings));
+    _playTapFeedback();
+    notifyListeners();
+  }
+
+  void toggleLabelRotation() {
+    _settings = _settings.copyWith(
+      labelRotationEnabled: !_settings.labelRotationEnabled,
+    );
+    unawaited(_storage.saveSettings(_settings));
+    _playTapFeedback();
+    notifyListeners();
+  }
+
+  void setTokenSkin(TokenSkin skin) {
+    _settings = _settings.copyWith(selectedTokenSkin: skin);
+    final s = _state;
+    if (s != null) {
+      _commitState(s.copyWith(tokenSkin: skin));
+    }
+    unawaited(_storage.saveSettings(_settings));
+    _playTapFeedback();
+    notifyListeners();
+  }
+
+  void setBoardTheme(BoardThemeId theme) {
+    _settings = _settings.copyWith(selectedTheme: theme);
+    final s = _state;
+    if (s != null) {
+      _commitState(s.copyWith(boardTheme: theme));
+    }
+    unawaited(_storage.saveSettings(_settings));
+    _playTapFeedback();
     notifyListeners();
   }
 
   Future<void> saveBeforeExit() async {
     _cancelTimers();
     await _storage.saveSettings(_settings);
-    final s = _state ?? _savedMatch;
+    final s = _state;
     if (s != null) {
-      await _storage.saveActiveMatch(s);
+      await _persistMatch(s);
     }
   }
 
@@ -276,7 +392,6 @@ class GameController extends ChangeNotifier {
   // Core Gameplay Actions
   // ---------------------------------------------------------------------------
 
-  /// Triggered by tapping the dice (human) or internally by an AI turn timer.
   Future<void> rollDice({bool fromAi = false}) async {
     final s = _state;
     if (s == null || s.turnPhase != TurnPhase.awaitingRoll) return;
@@ -289,7 +404,7 @@ class GameController extends ChangeNotifier {
     final rollingState = s.copyWith(
       turnPhase: TurnPhase.rolling,
       clearUndoSnapshot: true,
-      statusMessage: '${s.currentPlayer.name} rolling...',
+      clearStatusMessage: true,
     );
     _state = rollingState;
     _isDiceRolling = true;
@@ -298,9 +413,10 @@ class GameController extends ChangeNotifier {
     notifyListeners();
 
     unawaited(_sound.playDiceRoll());
+    _hapticLight();
 
     if (diceRollDuration > Duration.zero) {
-      _diceTicker = Timer.periodic(const Duration(milliseconds: 65), (_) {
+      _diceTicker = Timer.periodic(const Duration(milliseconds: 60), (_) {
         if (_disposed || epoch != _actionEpoch) return;
         _rollingDisplayFace = _random.nextInt(6) + 1;
         notifyListeners();
@@ -316,17 +432,17 @@ class GameController extends ChangeNotifier {
     final rolled = _random.nextInt(6) + 1;
     final nextSixes = rolled == 6 ? rollingState.consecutiveSixes + 1 : 0;
 
-    // Optional 3-consecutive-6s forfeit rule.
     if (_settings.threeSixesForfeitEnabled && nextSixes >= 3) {
       final forfeited = rollingState.copyWith(
         diceValue: rolled,
         consecutiveSixes: 0,
         turnPhase: TurnPhase.animating,
         clearUndoSnapshot: true,
-        statusMessage: '3 sixes! Turn forfeited',
+        statusMessage: '3 sixes! Forfeited',
       );
       _commitState(forfeited);
       unawaited(_sound.playInvalidMove());
+      _hapticMedium();
 
       await Future<void>.delayed(noMoveNoticeDuration);
       if (_disposed || epoch != _actionEpoch) return;
@@ -334,10 +450,10 @@ class GameController extends ChangeNotifier {
       return;
     }
 
-    final validMoves = rollingState.validTokenIndices(
+    final moverIdx = rollingState.effectiveMoverIndex(
       rollingState.currentPlayerIndex,
-      rolled,
     );
+    final validMoves = rollingState.validTokenIndices(moverIdx, rolled);
 
     if (validMoves.isEmpty) {
       final noMoveState = rollingState.copyWith(
@@ -345,7 +461,7 @@ class GameController extends ChangeNotifier {
         consecutiveSixes: 0,
         turnPhase: TurnPhase.animating,
         clearUndoSnapshot: true,
-        statusMessage: 'No valid moves',
+        statusMessage: 'No moves',
       );
       _commitState(noMoveState);
       unawaited(_sound.playInvalidMove());
@@ -360,9 +476,9 @@ class GameController extends ChangeNotifier {
       diceValue: rolled,
       consecutiveSixes: nextSixes,
       turnPhase: TurnPhase.awaitingMove,
-      statusMessage: rollingState.currentPlayer.isAi
-          ? '${rollingState.currentPlayer.name} rolled $rolled'
-          : 'Tap a highlighted token ($rolled)',
+      statusMessage: moverIdx != rollingState.currentPlayerIndex
+          ? 'Help ${rollingState.players[moverIdx].name}!'
+          : null,
     );
     _commitState(awaitingMoveState);
 
@@ -382,7 +498,8 @@ class GameController extends ChangeNotifier {
         s.diceValue == null) {
       return;
     }
-    final chosen = AiEngine.chooseMove(s, s.currentPlayerIndex, s.diceValue!);
+    final mover = s.effectiveMoverIndex(s.currentPlayerIndex);
+    final chosen = AiEngine.chooseMove(s, mover, s.diceValue!);
     if (chosen == null) {
       _advanceTurnAfterNoMove(s);
       return;
@@ -390,7 +507,7 @@ class GameController extends ChangeNotifier {
     unawaited(selectToken(chosen, fromAi: true));
   }
 
-  /// Moves a selected token step-by-step and saves a single Undo snapshot for human moves.
+  /// Moves a valid token step-by-step with parabolic hops, capture VFX, confetti, and 1-step Undo snapshot.
   Future<void> selectToken(int tokenIndex, {bool fromAi = false}) async {
     final s = _state;
     if (s == null || s.turnPhase != TurnPhase.awaitingMove) return;
@@ -399,8 +516,9 @@ class GameController extends ChangeNotifier {
     final dice = s.diceValue;
     if (dice == null) return;
 
-    final playerIdx = s.currentPlayerIndex;
-    final targetStep = s.targetStepForMove(playerIdx, tokenIndex, dice);
+    final turnIdx = s.currentPlayerIndex;
+    final moverIdx = s.effectiveMoverIndex(turnIdx);
+    final targetStep = s.targetStepForMove(moverIdx, tokenIndex, dice);
     if (targetStep == null) {
       if (!fromAi) {
         unawaited(_sound.playInvalidMove());
@@ -410,15 +528,17 @@ class GameController extends ChangeNotifier {
 
     _cancelTimers();
     final epoch = ++_actionEpoch;
-    final player = s.players[playerIdx];
-    final fromStep = player.tokenSteps[tokenIndex];
-    final capture = s.findCaptureTarget(playerIdx, targetStep);
+    final turnPlayer = s.players[turnIdx];
+    final mover = s.players[moverIdx];
+    final fromStep = mover.tokenSteps[tokenIndex];
+    final capture = s.findCaptureTarget(moverIdx, targetStep);
 
-    // Capture full snapshot RIGHT BEFORE mutating state (only for human moves).
-    final UndoSnapshot? snapshot = player.isAi
+    // Save immutable snapshot RIGHT BEFORE mutating state (human turns only).
+    final UndoSnapshot? snapshot = turnPlayer.isAi
         ? null
         : UndoSnapshot(
-            ownerPlayerIndex: playerIdx,
+            ownerPlayerIndex: turnIdx,
+            activeMoverIndex: moverIdx,
             diceValue: dice,
             consecutiveSixes: s.consecutiveSixes,
             playerTokenSteps: s.players
@@ -432,89 +552,114 @@ class GameController extends ChangeNotifier {
             capturedTokenIndex: capture?.$2,
           );
 
-    // Lock phase during step-by-step hop animation.
     _state = s.copyWith(
       turnPhase: TurnPhase.animating,
       clearUndoSnapshot: snapshot == null,
       lastUndoSnapshot: snapshot,
-      statusMessage: '${player.name} moving...',
+      clearStatusMessage: true,
     );
     notifyListeners();
 
-    // Animate step-by-step.
     if (fromStep == BoardGeometry.yardStep) {
-      _hoppingToken = (playerIdx, tokenIndex);
+      _hoppingToken = (moverIdx, tokenIndex);
       _hopIsUnlock = true;
-      _hopLift = 1.0;
-      _updateTokenStepInMemory(playerIdx, tokenIndex, 0);
+      _isSquashLanding = false;
+      _updateTokenStepInMemory(moverIdx, tokenIndex, 0);
       unawaited(_sound.playTokenUnlock());
+      _hapticMedium();
       notifyListeners();
       if (unlockDuration > Duration.zero) {
         await Future<void>.delayed(unlockDuration);
       }
       if (_disposed || epoch != _actionEpoch) return;
-      _hopLift = 0.0;
-      _hopIsUnlock = false;
       _hoppingToken = null;
+      _hopIsUnlock = false;
     } else {
       for (var step = fromStep + 1; step <= targetStep; step++) {
-        _hoppingToken = (playerIdx, tokenIndex);
+        _hoppingToken = (moverIdx, tokenIndex);
         _hopIsUnlock = false;
-        _hopLift = 1.0;
-        _updateTokenStepInMemory(playerIdx, tokenIndex, step);
+        _isSquashLanding = false;
+        _updateTokenStepInMemory(moverIdx, tokenIndex, step);
         unawaited(_sound.playStepHop());
+        _hapticLight();
         notifyListeners();
         if (stepHopDuration > Duration.zero) {
           await Future<void>.delayed(stepHopDuration);
         }
         if (_disposed || epoch != _actionEpoch) return;
       }
-      _hopLift = 0.0;
+      // Subtle squash-and-settle beat on landing.
+      _isSquashLanding = true;
       _hoppingToken = null;
+      notifyListeners();
+      if (stepHopDuration > Duration.zero) {
+        await Future<void>.delayed(const Duration(milliseconds: 70));
+      }
+      if (_disposed || epoch != _actionEpoch) return;
+      _isSquashLanding = false;
     }
 
-    // Apply post-landing outcomes (capture, star chime, home entry, win check).
     final updatedPlayers = List<PlayerState>.from(_state!.players);
     var didCapture = false;
-    String statusMsg;
 
     if (capture != null) {
       didCapture = true;
       final oppIdx = capture.$1;
       final oppTokenIdx = capture.$2;
+      final oppColor = updatedPlayers[oppIdx].color;
+      final capturePos = BoardGeometry.tokenPosition(
+        mover.color,
+        tokenIndex,
+        targetStep,
+      );
+
+      // Fire micro screen shake + impact flash + spark burst VFX.
+      _captureVfxTick++;
+      _captureVfxPos = capturePos;
+      _captureVfxColor = oppColor;
+      _returningToken = (oppIdx, oppTokenIdx);
+
       final oppSteps = List<int>.from(updatedPlayers[oppIdx].tokenSteps);
       oppSteps[oppTokenIdx] = BoardGeometry.yardStep;
       updatedPlayers[oppIdx] = updatedPlayers[oppIdx].copyWith(
         tokenSteps: oppSteps,
       );
       unawaited(_sound.playCapture());
-      statusMsg =
-          '${player.name} captured ${updatedPlayers[oppIdx].color.displayName}! Bonus roll';
+      _hapticHeavy();
+
       _state = _state!.copyWith(
         players: updatedPlayers,
-        statusMessage: statusMsg,
+        statusMessage: 'Captured!',
       );
       notifyListeners();
       if (captureDuration > Duration.zero) {
         await Future<void>.delayed(captureDuration);
       }
       if (_disposed || epoch != _actionEpoch) return;
+      _returningToken = null;
     } else if (targetStep == BoardGeometry.homeStep) {
       unawaited(_sound.playHomeEntry());
-      statusMsg = '${player.name} reached Home!';
-    } else if (BoardGeometry.isStarStep(player.color, targetStep)) {
+      _hapticHeavy();
+      _confettiTick++;
+      _confettiIsWin = false;
+      _confettiOrigin = BoardGeometry.tokenPosition(
+        mover.color,
+        tokenIndex,
+        BoardGeometry.homeStep,
+      );
+    } else if (BoardGeometry.isStarStep(mover.color, targetStep)) {
       unawaited(_sound.playSafeStar());
-      statusMsg = '${player.name} safe on star';
-    } else if (fromStep == BoardGeometry.yardStep) {
-      statusMsg = '${player.name} unlocked a token';
-    } else {
-      statusMsg = '';
+      _hapticMedium();
     }
 
     final finishOrder = List<int>.from(_state!.finishOrder);
-    if (updatedPlayers[playerIdx].hasAllTokensHome &&
-        !finishOrder.contains(playerIdx)) {
-      finishOrder.add(playerIdx);
+    if (updatedPlayers[moverIdx].hasAllTokensHome &&
+        !finishOrder.contains(moverIdx)) {
+      finishOrder.add(moverIdx);
+    } else if (_state!.gameRule == GameRule.quick &&
+        updatedPlayers[moverIdx].tokensInHomeCount >= 1 &&
+        !finishOrder.contains(moverIdx)) {
+      finishOrder.add(moverIdx);
     }
 
     final tempState = _state!.copyWith(
@@ -522,32 +667,29 @@ class GameController extends ChangeNotifier {
       finishOrder: finishOrder,
       lastUndoSnapshot: snapshot,
       clearUndoSnapshot: snapshot == null,
+      clearStatusMessage: !didCapture,
     );
 
-    if (tempState.isMatchComplete && updatedPlayers[playerIdx].hasAllTokensHome) {
+    if (tempState.isMatchComplete) {
       unawaited(_sound.playMatchWin());
+      _hapticHeavy();
+      _confettiTick++;
+      _confettiIsWin = true;
+      _confettiOrigin = const GridPos(7.5, 7.5);
       final winState = tempState.copyWith(
         turnPhase: TurnPhase.gameOver,
-        statusMessage: '${player.name} wins!',
+        statusMessage: tempState.winnerHeadline,
       );
       _commitState(winState);
       return;
     }
 
-    final earnedBonusTurn =
-        !updatedPlayers[playerIdx].hasAllTokensHome &&
-        (dice == 6 || didCapture);
-
+    final earnedBonusTurn = dice == 6 || didCapture;
     if (earnedBonusTurn) {
-      final msg = statusMsg.isNotEmpty
-          ? statusMsg
-          : (dice == 6
-                ? '${player.name} rolled 6 — Roll again!'
-                : '${player.name} — Bonus roll!');
       final bonusState = tempState.copyWith(
-        currentPlayerIndex: playerIdx,
+        currentPlayerIndex: turnIdx,
         turnPhase: TurnPhase.awaitingRoll,
-        statusMessage: msg,
+        statusMessage: didCapture ? 'Captured! Roll again' : 'Bonus roll!',
       );
       _commitState(bonusState);
 
@@ -557,23 +699,18 @@ class GameController extends ChangeNotifier {
       return;
     }
 
-    // Advance turn to the next active player.
-    final nextIdx = tempState.nextActivePlayerIndex(playerIdx);
+    // Advance turn cleanly to next active seat.
+    final nextIdx = tempState.nextActivePlayerIndex(turnIdx);
     updatedPlayers[nextIdx] = updatedPlayers[nextIdx].copyWith(
       undoUsedInTurn: false,
     );
-    final nextPlayer = updatedPlayers[nextIdx];
-    final nextIsAi = nextPlayer.isAi;
+    final nextIsAi = updatedPlayers[nextIdx].isAi;
     final nextState = tempState.copyWith(
       players: updatedPlayers,
       currentPlayerIndex: nextIdx,
       turnPhase: TurnPhase.awaitingRoll,
       consecutiveSixes: 0,
-      statusMessage: nextIsAi
-          ? (snapshot != null
-                ? 'Undo available • ${nextPlayer.name} next'
-                : '${nextPlayer.name} rolling...')
-          : '${nextPlayer.name} — Tap dice to roll',
+      clearStatusMessage: true,
     );
     _commitState(nextState);
 
@@ -587,7 +724,7 @@ class GameController extends ChangeNotifier {
     }
   }
 
-  /// Reverts the single last completed human move, keeping the exact dice value.
+  /// Reverts the single last completed human move across all rules, keeping the exact dice roll.
   void undoLastMove() {
     final s = _state;
     if (s == null || !s.canUndo(_settings.undoLimitMode)) return;
@@ -595,11 +732,7 @@ class GameController extends ChangeNotifier {
     final snap = s.lastUndoSnapshot!;
     _cancelTimers();
     _actionEpoch++;
-    _hoppingToken = null;
-    _hopLift = 0.0;
-    _hopIsUnlock = false;
-    _isAiGraceActive = false;
-    _aiGraceProgress = 0.0;
+    _clearTransientVisuals();
 
     final restoredPlayers = List<PlayerState>.generate(4, (idx) {
       final p = s.players[idx];
@@ -621,12 +754,12 @@ class GameController extends ChangeNotifier {
       diceValue: snap.diceValue,
       consecutiveSixes: snap.consecutiveSixes,
       finishOrder: List<int>.unmodifiable(snap.finishOrder),
-      clearUndoSnapshot: true, // Strictly single-step undo (no chaining).
-      statusMessage:
-          'Move undone — Pick a token (${snap.diceValue})',
+      clearUndoSnapshot: true,
+      clearStatusMessage: true,
     );
 
     unawaited(_sound.playUndo());
+    _hapticSelection();
     _commitState(restored);
   }
 
@@ -654,9 +787,7 @@ class GameController extends ChangeNotifier {
       turnPhase: TurnPhase.awaitingRoll,
       consecutiveSixes: 0,
       clearUndoSnapshot: true,
-      statusMessage: players[nextIdx].isAi
-          ? '${players[nextIdx].name} rolling...'
-          : '${players[nextIdx].name} — Tap dice to roll',
+      clearStatusMessage: true,
     );
     _commitState(nextState);
     if (nextState.currentPlayer.isAi) {
@@ -673,7 +804,7 @@ class GameController extends ChangeNotifier {
       _aiGraceProgress = 1.0;
       final totalMs = delay.inMilliseconds;
       final stopwatch = Stopwatch()..start();
-      _graceTickTimer = Timer.periodic(const Duration(milliseconds: 50), (t) {
+      _graceTickTimer = Timer.periodic(const Duration(milliseconds: 40), (t) {
         if (_disposed || epoch != _actionEpoch) {
           t.cancel();
           return;
@@ -700,9 +831,56 @@ class GameController extends ChangeNotifier {
 
   void _commitState(GameState next) {
     _state = next;
-    _savedMatch = next;
-    unawaited(_storage.saveActiveMatch(next));
+    unawaited(_persistMatch(next));
     notifyListeners();
+  }
+
+  Future<void> _persistMatch(GameState next) async {
+    await _storage.upsertSavedGame(next);
+    _savedGames = _storage.loadSavedGames();
+  }
+
+  void _clearTransientVisuals() {
+    _hoppingToken = null;
+    _hopIsUnlock = false;
+    _isSquashLanding = false;
+    _returningToken = null;
+    _isDiceRolling = false;
+    _isAiGraceActive = false;
+    _aiGraceProgress = 0.0;
+  }
+
+  void _playTapFeedback() {
+    unawaited(_sound.playButtonTap());
+    _hapticSelection();
+  }
+
+  void _hapticSelection() {
+    if (!_settings.hapticsEnabled) return;
+    try {
+      unawaited(HapticFeedback.selectionClick());
+    } catch (_) {}
+  }
+
+  void _hapticLight() {
+    if (!_settings.hapticsEnabled) return;
+    try {
+      unawaited(HapticFeedback.lightImpact());
+    } catch (_) {}
+  }
+
+  void _hapticMedium() {
+    if (!_settings.hapticsEnabled) return;
+    try {
+      unawaited(HapticFeedback.mediumImpact());
+    } catch (_) {}
+  }
+
+  void _hapticHeavy() {
+    if (!_settings.hapticsEnabled) return;
+    try {
+      unawaited(HapticFeedback.heavyImpact());
+    } catch (_) {}
   }
 
   void _cancelTimers() {

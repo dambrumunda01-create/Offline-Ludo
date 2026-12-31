@@ -6,101 +6,129 @@ import '../models/board_geometry.dart';
 import '../models/ludo_enums.dart';
 import '../theme/ludo_palette.dart';
 
-/// Paints the classic 15x15 Ludo board: yards, track grid, start squares,
-/// 4 safe star squares, directional entry arrows, colored home lanes, and center home triangles.
+/// Paints the bright, glossy classic 15x15 Ludo board matching the chosen offline theme.
 class LudoBoardPainter extends CustomPainter {
-  const LudoBoardPainter({this.activePlayerColor});
+  const LudoBoardPainter({
+    this.themeId = BoardThemeId.classicBlue,
+    this.activePlayerColor,
+    this.playerLabels,
+    this.rotateLabels = true,
+    this.isPreview = false,
+  });
 
+  final BoardThemeId themeId;
   final PlayerColor? activePlayerColor;
+  final Map<PlayerColor, String>? playerLabels;
+  final bool rotateLabels;
+  final bool isPreview;
 
   @override
   void paint(Canvas canvas, Size size) {
+    final theme = LudoPalette.of(themeId);
     final cell = size.width / BoardGeometry.boardSize;
 
-    // Warm ivory base surface.
+    // Crisp bright base surface.
     canvas.drawRect(
       Offset.zero & size,
-      Paint()..color = LudoPalette.boardSurface,
+      Paint()..color = theme.tileLight,
     );
 
-    // 1. Track grid cells.
-    final cellBorderPaint = Paint()
-      ..color = LudoPalette.gridLine
+    final borderPaint = Paint()
+      ..color = theme.tileBorder
       ..style = PaintingStyle.stroke
-      ..strokeWidth = math.max(0.8, cell * 0.035);
+      ..strokeWidth = math.max(0.7, cell * 0.036);
 
+    // 1. Track cells with crisp beveled white gloss.
     for (final gc in BoardGeometry.outerTrack) {
       final rect = _cellRect(gc, cell);
-      canvas.drawRect(rect, Paint()..color = LudoPalette.boardSurface);
-      canvas.drawRect(rect, cellBorderPaint);
+      canvas.drawRect(rect, Paint()..color = theme.tileBevel);
+      final inner = rect.deflate(cell * 0.06);
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(inner, Radius.circular(cell * 0.12)),
+        Paint()..color = theme.tileLight,
+      );
+      canvas.drawRect(rect, borderPaint);
     }
 
-    // 2. Colored 5-cell home lanes.
+    // 2. Bright glossy 5-cell home lanes.
     for (final entry in BoardGeometry.homeLanes.entries) {
       final color = entry.key;
-      final fillPaint = Paint()..color = LudoPalette.primary(color);
-      final innerTint = Paint()
-        ..color = Colors.white.withValues(alpha: 0.14);
+      final fill = theme.primary(color);
+      final dark = theme.dark(color);
       for (final gc in entry.value) {
         final rect = _cellRect(gc, cell);
-        canvas.drawRect(rect, fillPaint);
-        canvas.drawRect(rect.deflate(cell * 0.1), innerTint);
-        canvas.drawRect(rect, cellBorderPaint);
+        canvas.drawRect(
+          rect,
+          Paint()
+            ..shader = LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [Color.lerp(fill, Colors.white, 0.18)!, fill, dark],
+              stops: const [0.0, 0.58, 1.0],
+            ).createShader(rect),
+        );
+        canvas.drawRect(rect, borderPaint);
       }
     }
 
     // 3. Colored start squares on the shared ring.
     for (final entry in BoardGeometry.startIndices.entries) {
       final color = entry.key;
+      final fill = theme.primary(color);
+      final dark = theme.dark(color);
       final rect = _cellRect(BoardGeometry.outerTrack[entry.value], cell);
-      canvas.drawRect(rect, Paint()..color = LudoPalette.primary(color));
-      canvas.drawRect(rect, cellBorderPaint);
-      // Crisp white safety ring marker inside each colored start cell.
-      canvas.drawCircle(
-        rect.center,
-        cell * 0.28,
+      canvas.drawRect(
+        rect,
         Paint()
-          ..color = Colors.white.withValues(alpha: 0.85)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = math.max(1.2, cell * 0.06),
+          ..shader = LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [Color.lerp(fill, Colors.white, 0.16)!, fill, dark],
+          ).createShader(rect),
       );
+      canvas.drawRect(rect, borderPaint);
     }
 
-    // 4. Four safe star squares.
+    // 4. Four bold outlined safe star squares.
     for (final idx in BoardGeometry.starIndices) {
       final rect = _cellRect(BoardGeometry.outerTrack[idx], cell);
-      canvas.drawRect(rect, Paint()..color = const Color(0xFFF3EFE6));
-      canvas.drawRect(rect, cellBorderPaint);
-      _drawStar(
+      canvas.drawRect(rect, Paint()..color = theme.tileLight);
+      canvas.drawRect(rect, borderPaint);
+      _drawOutlinedStar(
         canvas,
         rect.center,
-        cell * 0.34,
-        cell * 0.16,
-        const Color(0xFF4B5563),
+        cell * 0.37,
+        cell * 0.17,
+        theme.starStroke,
       );
     }
 
-    // 5. Directional home-lane entry arrows.
+    // 5. Inward directional home-lane entry arrows.
     for (final entry in BoardGeometry.entryArrowIndices.entries) {
       final color = entry.key;
       final rect = _cellRect(BoardGeometry.outerTrack[entry.value], cell);
       final angle = switch (color) {
-        PlayerColor.blue => -math.pi / 2, // pointing UP
-        PlayerColor.red => 0.0, // pointing RIGHT
-        PlayerColor.green => math.pi / 2, // pointing DOWN
-        PlayerColor.yellow => math.pi, // pointing LEFT
+        PlayerColor.blue => -math.pi / 2,
+        PlayerColor.red => 0.0,
+        PlayerColor.green => math.pi / 2,
+        PlayerColor.yellow => math.pi,
       };
-      _drawEntryArrow(canvas, rect.center, cell * 0.31, angle, color);
+      _drawEntryArrow(canvas, rect.center, cell * 0.30, angle, theme.primary(color));
     }
 
-    // 6. Four 6x6 starting yards.
-    _drawYard(canvas, PlayerColor.blue, 0, 9, cell);
-    _drawYard(canvas, PlayerColor.red, 0, 0, cell);
-    _drawYard(canvas, PlayerColor.green, 9, 0, cell);
-    _drawYard(canvas, PlayerColor.yellow, 9, 9, cell);
+    // 6. Four bright glossy 6x6 yards with white inner pads and 4 recessed sockets.
+    _drawYard(canvas, theme, PlayerColor.blue, 0, 9, cell);
+    _drawYard(canvas, theme, PlayerColor.red, 0, 0, cell);
+    _drawYard(canvas, theme, PlayerColor.green, 9, 0, cell);
+    _drawYard(canvas, theme, PlayerColor.yellow, 9, 9, cell);
 
-    // 7. Center 3x3 Home triangles.
-    _drawCenterHome(canvas, cell);
+    // 7. Glossy center 3x3 Home triangles.
+    _drawCenterHome(canvas, theme, cell);
+
+    // 8. Optional yard-edge player labels (matching classic reference layout).
+    if (!isPreview && playerLabels != null) {
+      _drawYardLabels(canvas, cell);
+    }
   }
 
   Rect _cellRect(GridCell gc, double cell) =>
@@ -108,6 +136,7 @@ class LudoBoardPainter extends CustomPainter {
 
   void _drawYard(
     Canvas canvas,
+    BoardThemeData theme,
     PlayerColor color,
     int startCol,
     int startRow,
@@ -119,55 +148,64 @@ class LudoBoardPainter extends CustomPainter {
       6 * cell,
       6 * cell,
     );
-    final isActive = activePlayerColor == color;
-    canvas.drawRect(outer, Paint()..color = LudoPalette.primary(color));
+    final fill = theme.primary(color);
+    final dark = theme.dark(color);
 
-    if (isActive) {
+    canvas.drawRect(
+      outer,
+      Paint()
+        ..shader = LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [Color.lerp(fill, Colors.white, 0.14)!, fill, dark],
+          stops: const [0.0, 0.55, 1.0],
+        ).createShader(outer),
+    );
+
+    if (!isPreview && activePlayerColor == color) {
       canvas.drawRect(
-        outer.deflate(cell * 0.14),
+        outer.deflate(cell * 0.08),
         Paint()
-          ..color = Colors.white.withValues(alpha: 0.92)
+          ..color = Colors.white.withValues(alpha: 0.90)
           ..style = PaintingStyle.stroke
-          ..strokeWidth = math.max(2.0, cell * 0.12),
+          ..strokeWidth = math.max(1.8, cell * 0.10),
       );
     }
 
-    // Inner rounded white pad holding the 4 token slots.
-    final pad = outer.deflate(cell * 0.95);
-    final rrect = RRect.fromRectAndRadius(pad, Radius.circular(cell * 0.48));
+    // Crisp white inner yard box with subtle drop shadow.
+    final pad = outer.deflate(cell * 1.02);
+    final rrect = RRect.fromRectAndRadius(pad, Radius.circular(cell * 0.16));
     canvas.drawRRect(
-      rrect.shift(Offset(0, cell * 0.08)),
-      Paint()..color = Colors.black.withValues(alpha: 0.14),
+      rrect.shift(Offset(0, cell * 0.07)),
+      Paint()..color = Colors.black.withValues(alpha: 0.16),
     );
-    canvas.drawRRect(rrect, Paint()..color = LudoPalette.boardSurface);
-    canvas.drawRRect(
-      rrect,
-      Paint()
-        ..color = LudoPalette.dark(color).withValues(alpha: 0.25)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = math.max(1.0, cell * 0.05),
-    );
+    canvas.drawRRect(rrect, Paint()..color = theme.yardPad);
 
-    // Four colored circle wells.
+    // 4 recessed colored sockets matching token positions.
     for (final slot in BoardGeometry.yardSlots[color]!) {
       final center = Offset(slot.x * cell, slot.y * cell);
+      final r = cell * 0.52;
       canvas.drawCircle(
         center,
-        cell * 0.56,
-        Paint()..color = LudoPalette.light(color),
+        r,
+        Paint()
+          ..shader = RadialGradient(
+            center: const Alignment(0.18, 0.22),
+            colors: [fill, dark],
+          ).createShader(Rect.fromCircle(center: center, radius: r)),
       );
       canvas.drawCircle(
         center,
-        cell * 0.56,
+        r,
         Paint()
-          ..color = LudoPalette.primary(color)
+          ..color = dark.withValues(alpha: 0.45)
           ..style = PaintingStyle.stroke
-          ..strokeWidth = math.max(1.5, cell * 0.09),
+          ..strokeWidth = math.max(1.0, cell * 0.06),
       );
     }
   }
 
-  void _drawCenterHome(Canvas canvas, double cell) {
+  void _drawCenterHome(Canvas canvas, BoardThemeData theme, double cell) {
     final left = 6 * cell;
     final top = 6 * cell;
     final right = 9 * cell;
@@ -175,18 +213,29 @@ class LudoBoardPainter extends CustomPainter {
     final center = Offset(7.5 * cell, 7.5 * cell);
 
     void drawTri(Offset a, Offset b, PlayerColor color) {
+      final fill = theme.primary(color);
+      final dark = theme.dark(color);
       final path = Path()
         ..moveTo(a.dx, a.dy)
         ..lineTo(b.dx, b.dy)
         ..lineTo(center.dx, center.dy)
         ..close();
-      canvas.drawPath(path, Paint()..color = LudoPalette.primary(color));
+      final bounds = path.getBounds();
       canvas.drawPath(
         path,
         Paint()
-          ..color = Colors.white.withValues(alpha: 0.85)
+          ..shader = LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [Color.lerp(fill, Colors.white, 0.20)!, fill, dark],
+          ).createShader(bounds),
+      );
+      canvas.drawPath(
+        path,
+        Paint()
+          ..color = Colors.white.withValues(alpha: 0.58)
           ..style = PaintingStyle.stroke
-          ..strokeWidth = math.max(1.2, cell * 0.055),
+          ..strokeWidth = math.max(0.8, cell * 0.045),
       );
     }
 
@@ -194,27 +243,14 @@ class LudoBoardPainter extends CustomPainter {
     drawTri(Offset(left, top), Offset(left, bottom), PlayerColor.red);
     drawTri(Offset(left, top), Offset(right, top), PlayerColor.green);
     drawTri(Offset(right, top), Offset(right, bottom), PlayerColor.yellow);
-
-    // Outer frame for center 3x3 box.
-    canvas.drawRect(
-      Rect.fromLTRB(left, top, right, bottom),
-      Paint()
-        ..color = LudoPalette.dark(PlayerColor.blue).withValues(alpha: 0.35)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = math.max(1.2, cell * 0.06),
-    );
-
-    // Subtle crisp emblem dot at exact center apex.
-    canvas.drawCircle(center, cell * 0.22, Paint()..color = Colors.white);
-    _drawStar(canvas, center, cell * 0.16, cell * 0.07, LudoPalette.accentGold);
   }
 
-  void _drawStar(
+  void _drawOutlinedStar(
     Canvas canvas,
     Offset center,
     double outerR,
     double innerR,
-    Color color,
+    Color strokeColor,
   ) {
     final path = Path();
     for (var i = 0; i < 10; i++) {
@@ -231,7 +267,15 @@ class LudoBoardPainter extends CustomPainter {
       }
     }
     path.close();
-    canvas.drawPath(path, Paint()..color = color);
+    canvas.drawPath(path, Paint()..color = Colors.white);
+    canvas.drawPath(
+      path,
+      Paint()
+        ..color = strokeColor
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = math.max(1.2, outerR * 0.16)
+        ..strokeJoin = StrokeJoin.round,
+    );
   }
 
   void _drawEntryArrow(
@@ -239,25 +283,99 @@ class LudoBoardPainter extends CustomPainter {
     Offset center,
     double radius,
     double angle,
-    PlayerColor color,
+    Color color,
   ) {
     canvas.save();
     canvas.translate(center.dx, center.dy);
     canvas.rotate(angle);
     final path = Path()
-      ..moveTo(-radius * 0.85, -radius * 0.34)
-      ..lineTo(radius * 0.08, -radius * 0.34)
-      ..lineTo(radius * 0.08, -radius * 0.72)
+      ..moveTo(-radius * 0.90, -radius * 0.14)
+      ..lineTo(radius * 0.28, -radius * 0.14)
+      ..lineTo(radius * 0.28, -radius * 0.52)
       ..lineTo(radius * 0.92, 0)
-      ..lineTo(radius * 0.08, radius * 0.72)
-      ..lineTo(radius * 0.08, radius * 0.34)
-      ..lineTo(-radius * 0.85, radius * 0.34)
+      ..lineTo(radius * 0.28, radius * 0.52)
+      ..lineTo(radius * 0.28, radius * 0.14)
+      ..lineTo(-radius * 0.90, radius * 0.14)
       ..close();
-    canvas.drawPath(path, Paint()..color = LudoPalette.primary(color));
+    canvas.drawPath(path, Paint()..color = color);
     canvas.restore();
+  }
+
+  void _drawYardLabels(Canvas canvas, double cell) {
+    void paintLabel(
+      String text,
+      Offset pos,
+      double angle,
+    ) {
+      if (text.isEmpty) return;
+      final trimmed = text.length > 12 ? '${text.substring(0, 11)}…' : text;
+      final fontSize = (cell * 0.56).clamp(9.0, 15.0);
+      final strokePainter = TextPainter(
+        text: TextSpan(
+          text: trimmed,
+          style: TextStyle(
+            fontSize: fontSize,
+            fontWeight: FontWeight.w900,
+            foreground: Paint()
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = 2.6
+              ..color = Colors.black.withValues(alpha: 0.72),
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      final fillPainter = TextPainter(
+        text: TextSpan(
+          text: trimmed,
+          style: TextStyle(
+            fontSize: fontSize,
+            fontWeight: FontWeight.w900,
+            color: Colors.white,
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+      )..layout();
+
+      canvas.save();
+      canvas.translate(pos.dx, pos.dy);
+      canvas.rotate(angle);
+      final offset = Offset(-fillPainter.width / 2, -fillPainter.height / 2);
+      strokePainter.paint(canvas, offset);
+      fillPainter.paint(canvas, offset);
+      canvas.restore();
+    }
+
+    // Blue (bottom-left edge, upright)
+    paintLabel(
+      playerLabels![PlayerColor.blue] ?? '',
+      Offset(3.0 * cell, 14.52 * cell),
+      0,
+    );
+    // Red (top-left edge, rotated along left border when enabled)
+    paintLabel(
+      playerLabels![PlayerColor.red] ?? '',
+      rotateLabels ? Offset(0.50 * cell, 3.0 * cell) : Offset(3.0 * cell, 0.50 * cell),
+      rotateLabels ? math.pi / 2 : 0,
+    );
+    // Green (top-right edge, inverted when enabled)
+    paintLabel(
+      playerLabels![PlayerColor.green] ?? '',
+      Offset(12.0 * cell, 0.50 * cell),
+      rotateLabels ? math.pi : 0,
+    );
+    // Yellow (bottom-right edge, rotated along right border when enabled)
+    paintLabel(
+      playerLabels![PlayerColor.yellow] ?? '',
+      rotateLabels ? Offset(14.50 * cell, 12.0 * cell) : Offset(12.0 * cell, 14.52 * cell),
+      rotateLabels ? -math.pi / 2 : 0,
+    );
   }
 
   @override
   bool shouldRepaint(covariant LudoBoardPainter oldDelegate) =>
-      oldDelegate.activePlayerColor != activePlayerColor;
+      oldDelegate.themeId != themeId ||
+      oldDelegate.activePlayerColor != activePlayerColor ||
+      oldDelegate.rotateLabels != rotateLabels ||
+      oldDelegate.isPreview != isPreview ||
+      oldDelegate.playerLabels != playerLabels;
 }

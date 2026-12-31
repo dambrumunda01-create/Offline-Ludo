@@ -11,11 +11,17 @@ class UndoSnapshot {
     required this.movedTokenIndex,
     required this.fromStep,
     required this.toStep,
+    int? activeMoverIndex,
     this.capturedPlayerIndex,
     this.capturedTokenIndex,
-  });
+  }) : activeMoverIndex = activeMoverIndex ?? ownerPlayerIndex;
 
+  /// Whose turn it was when the move occurred (owns the Undo charge).
   final int ownerPlayerIndex;
+
+  /// Whose token actually moved (differs from [ownerPlayerIndex] in Team Up when assisting a partner).
+  final int activeMoverIndex;
+
   final int diceValue;
   final int consecutiveSixes;
 
@@ -33,6 +39,7 @@ class UndoSnapshot {
 
   Map<String, dynamic> toJson() => {
     'ownerPlayerIndex': ownerPlayerIndex,
+    'activeMoverIndex': activeMoverIndex,
     'diceValue': diceValue,
     'consecutiveSixes': consecutiveSixes,
     'playerTokenSteps': playerTokenSteps,
@@ -55,8 +62,10 @@ class UndoSnapshot {
     final finish = (json['finishOrder'] as List<dynamic>?)
         ?.map((v) => (v as num).toInt())
         .toList();
+    final owner = (json['ownerPlayerIndex'] as num).toInt();
     return UndoSnapshot(
-      ownerPlayerIndex: (json['ownerPlayerIndex'] as num).toInt(),
+      ownerPlayerIndex: owner,
+      activeMoverIndex: (json['activeMoverIndex'] as num?)?.toInt() ?? owner,
       diceValue: (json['diceValue'] as num).toInt(),
       consecutiveSixes: (json['consecutiveSixes'] as num?)?.toInt() ?? 0,
       playerTokenSteps: List<List<int>>.unmodifiable(steps),

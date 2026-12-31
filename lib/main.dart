@@ -17,7 +17,7 @@ Future<void> main() async {
     const SystemUiOverlayStyle(
       statusBarColor: Colors.transparent,
       statusBarIconBrightness: Brightness.light,
-      systemNavigationBarColor: LudoPalette.bgBottom,
+      systemNavigationBarColor: LudoPalette.royalBottom,
       systemNavigationBarIconBrightness: Brightness.light,
     ),
   );
@@ -88,7 +88,7 @@ class _OfflineLudoAppState extends State<OfflineLudoApp>
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         brightness: Brightness.dark,
-        scaffoldBackgroundColor: LudoPalette.bgTop,
+        scaffoldBackgroundColor: LudoPalette.royalTop,
         colorScheme: ColorScheme.fromSeed(
           seedColor: LudoPalette.bluePrimary,
           brightness: Brightness.dark,

@@ -1,9 +1,11 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../controllers/game_controller.dart';
+import '../models/ludo_enums.dart';
 import '../theme/ludo_palette.dart';
+import 'glossy_ui.dart';
 
-/// End-of-match overlay card with winner badge, Undo option for winning human move, and replay actions.
+/// Joyful glossy gold-bordered celebration overlay supporting Classic, Team Up (2v2), and Quick wins.
 class VictoryOverlay extends StatelessWidget {
   const VictoryOverlay({super.key, required this.controller});
 
@@ -12,157 +14,182 @@ class VictoryOverlay extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final state = controller.state;
-    if (state == null || state.finishOrder.isEmpty) {
-      return const SizedBox.shrink();
-    }
-    final winner = state.players[state.finishOrder.first];
+    if (state == null) return const SizedBox.shrink();
+
     final activeCount = state.players.where((p) => p.isActive).length;
-    final canContinue = state.finishOrder.length < activeCount - 1;
+    final canContinue = state.gameRule == GameRule.classic &&
+        state.finishOrder.length < activeCount - 1;
     final canUndoWin = controller.canUndoNow;
 
     return ColoredBox(
-      color: Colors.black.withValues(alpha: 0.64),
+      color: const Color(0xB3021329),
       child: Center(
-        child: Container(
-          margin: const EdgeInsets.symmetric(horizontal: 28),
-          padding: const EdgeInsets.all(24),
-          decoration: BoxDecoration(
-            color: LudoPalette.surfaceCard,
-            borderRadius: BorderRadius.circular(24),
-            border: Border.all(
-              color: LudoPalette.primary(winner.color),
-              width: 2.5,
-            ),
-            boxShadow: [
-              BoxShadow(
-                color: LudoPalette.primary(winner.color).withValues(alpha: 0.4),
-                blurRadius: 28,
-              ),
-            ],
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: 68,
-                height: 68,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: LudoPalette.primary(winner.color),
-                  border: Border.all(color: Colors.white, width: 3),
-                ),
-                child: const Icon(
-                  Icons.emoji_events_rounded,
-                  color: LudoPalette.accentGold,
-                  size: 38,
-                ),
-              ),
-              const SizedBox(height: 14),
-              Text(
-                '${winner.name} Wins!',
-                textAlign: TextAlign.center,
-                style: const TextStyle(
-                  color: LudoPalette.textPrimary,
-                  fontSize: 24,
-                  fontWeight: FontWeight.w800,
-                ),
-              ),
-              const SizedBox(height: 12),
-              for (var i = 0; i < state.finishOrder.length; i++)
-                Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 3),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        '#${i + 1}',
-                        style: const TextStyle(
-                          color: LudoPalette.accentGold,
-                          fontWeight: FontWeight.w800,
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Container(
-                        width: 10,
-                        height: 10,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: LudoPalette.primary(
-                            state.players[state.finishOrder[i]].color,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 6),
-                      Text(
-                        state.players[state.finishOrder[i]].name,
-                        style: const TextStyle(
-                          color: LudoPalette.textPrimary,
-                          fontWeight: FontWeight.w600,
-                        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 24),
+          child: GlossyPanel(
+            borderRadius: 26,
+            borderColor: LudoPalette.goldBright,
+            borderWidth: 3.5,
+            padding: const EdgeInsets.all(22),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 74,
+                  height: 74,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    gradient: const LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [Color(0xFFFFEE58), Color(0xFFFF9800)],
+                    ),
+                    border: Border.all(color: Colors.white, width: 3.5),
+                    boxShadow: [
+                      BoxShadow(
+                        color: LudoPalette.goldBright.withValues(alpha: 0.65),
+                        blurRadius: 22,
+                        spreadRadius: 2,
                       ),
                     ],
                   ),
-                ),
-              const SizedBox(height: 20),
-              SizedBox(
-                width: double.infinity,
-                child: FilledButton.icon(
-                  onPressed: controller.restartCurrentMatch,
-                  style: FilledButton.styleFrom(
-                    backgroundColor: LudoPalette.primary(winner.color),
-                    padding: const EdgeInsets.symmetric(vertical: 13),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(14),
-                    ),
-                  ),
-                  icon: const Icon(Icons.replay_rounded),
-                  label: const Text(
-                    'Play Again',
-                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+                  child: const Icon(
+                    Icons.emoji_events_rounded,
+                    color: Colors.white,
+                    size: 42,
                   ),
                 ),
-              ),
-              if (canContinue) ...[
-                const SizedBox(height: 8),
-                SizedBox(
-                  width: double.infinity,
-                  child: OutlinedButton(
-                    onPressed: controller.continueForRemainingRanks,
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: LudoPalette.textPrimary,
-                      side: const BorderSide(color: LudoPalette.borderSubtle),
-                      padding: const EdgeInsets.symmetric(vertical: 12),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(14),
+                const SizedBox(height: 12),
+                GlossyHeading(
+                  state.winnerHeadline,
+                  fontSize: 24,
+                  color: LudoPalette.goldBright,
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  '${state.gameRule.shortLabel}${state.oneTokenOut ? ' • One Token Out' : ''}',
+                  style: TextStyle(
+                    color: Colors.white.withValues(alpha: 0.85),
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                if (state.finishOrder.isNotEmpty &&
+                    state.gameRule != GameRule.teamUp) ...[
+                  const SizedBox(height: 12),
+                  for (var i = 0; i < state.finishOrder.length; i++)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 2),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            '#${i + 1}',
+                            style: const TextStyle(
+                              color: LudoPalette.goldBright,
+                              fontWeight: FontWeight.w900,
+                              fontSize: 14,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Container(
+                            width: 11,
+                            height: 11,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: LudoPalette.primary(
+                                state.players[state.finishOrder[i]].color,
+                              ),
+                              border: Border.all(color: Colors.white, width: 1.4),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Text(
+                            state.players[state.finishOrder[i]].name,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
-                    child: const Text('Continue for 2nd / 3rd'),
+                ],
+                const SizedBox(height: 18),
+                SizedBox(
+                  width: double.infinity,
+                  child: GlossyButton(
+                    style: GlossyButtonStyle.green,
+                    borderRadius: 20,
+                    onTap: controller.restartCurrentMatch,
+                    child: const Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(Icons.replay_rounded, color: Colors.white),
+                        SizedBox(width: 8),
+                        GlossyHeading('Play Again', fontSize: 17, color: Colors.white),
+                      ],
+                    ),
+                  ),
+                ),
+                if (canContinue) ...[
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    width: double.infinity,
+                    child: GlossyButton(
+                      borderRadius: 20,
+                      padding: const EdgeInsets.symmetric(vertical: 10),
+                      onTap: controller.continueForRemainingRanks,
+                      child: const Text(
+                        'Continue for 2nd / 3rd',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+                if (canUndoWin) ...[
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    width: double.infinity,
+                    child: GlossyButton(
+                      style: GlossyButtonStyle.orange,
+                      borderRadius: 20,
+                      padding: const EdgeInsets.symmetric(vertical: 9),
+                      onTap: controller.undoLastMove,
+                      child: const Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Icon(Icons.undo_rounded, color: Colors.white, size: 20),
+                          SizedBox(width: 6),
+                          Text(
+                            'Undo Winning Move',
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.w900,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 10),
+                TextButton(
+                  onPressed: controller.returnToHomeMenu,
+                  child: const Text(
+                    'Main Menu',
+                    style: TextStyle(
+                      color: LudoPalette.goldBright,
+                      fontWeight: FontWeight.w800,
+                      fontSize: 14,
+                    ),
                   ),
                 ),
               ],
-              if (canUndoWin) ...[
-                const SizedBox(height: 8),
-                TextButton.icon(
-                  onPressed: controller.undoLastMove,
-                  icon: const Icon(
-                    Icons.undo_rounded,
-                    color: LudoPalette.accentGold,
-                  ),
-                  label: const Text(
-                    'Undo Last Move',
-                    style: TextStyle(color: LudoPalette.accentGold),
-                  ),
-                ),
-              ],
-              const SizedBox(height: 4),
-              TextButton(
-                onPressed: controller.returnToHomeMenu,
-                child: const Text(
-                  'Main Menu',
-                  style: TextStyle(color: LudoPalette.textSecondary),
-                ),
-              ),
-            ],
+            ),
           ),
         ),
       ),
